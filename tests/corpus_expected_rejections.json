@@ -1,0 +1,10 @@
+{
+  "4defba5831430c6716349f23c84b9b8f92e9a3c5bd4dc8def5f065da378b3edb": {
+    "file": "public/dcm/grim1.dc3",
+    "error": "DCM at 0x1c002 (pass 5, sector 911, record 0x1c001): unknown sector coding $61"
+  },
+  "86bc38b5450eb7126e2431a1a3fa99ac8116e309fc9db0f65807b48c5097add0": {
+    "file": "public/dcm/grim2.dc3",
+    "error": "DCM at 0xd96f (pass 3, sector 488, record 0xd940): RLE offsets go backwards or exceed sector size"
+  }
+}

@@ -1,0 +1,17 @@
+/build/
+/.venv/
+__pycache__/
+*.py[cod]
+/disk_images/
+/recovered/
+/tests/fixtures/roms/
+/tests/fixtures/bibodos/*
+!/tests/fixtures/bibodos/README.md
+/tests/fixtures/atr/*
+!/tests/fixtures/atr/README.md
+*.[aA][tT][rR]
+*.[fF][dD][aA]
+*.[dD][cC][mM]
+*.[dD][cC]3
+!/tests/fixtures/atr/public/
+!/tests/fixtures/atr/public/**

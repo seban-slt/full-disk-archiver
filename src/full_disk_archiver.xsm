@@ -1,0 +1,2463 @@
+; Full Disk Archiver 1.1.
+; Seban / Code3 / Slight, 1993, 2026.
+; See README.md for usage, building and format documentation.
+
+				org	$0500
+
+; XEX INIT: wait for the top of a frame and disable display DMA.
+; This small routine runs while the executable loads; its page later holds
+; frequency_lo. It need not survive program startup.
+
+loader_init			lda	$d40b
+				bne	loader_init
+				sta	$d400
+				sta	$22f
+				rts
+
+				ini	loader_init
+
+; Fixed buffers and OS entry points
+
+font_buffer			equ	$bc00 ; 1 KB rearranged character set; BASIC must be disabled.
+sector_buffer			equ	$0400 ; One sector, or a 12-byte PERCOM block during geometry setup.
+frequency_lo			equ	$0500 ; 256 low frequency bytes; reuses the loader init page after startup.
+frequency_hi			equ	$0600 ; 256 high frequency bytes (a count of 256 must not wrap to zero).
+
+cio_vector			equ	$e456 ; Public OS CIO entry point.
+sio_vector			equ	$e459 ; Public OS SIO entry point.
+eof_status			equ	136 ; CIO end-of-file status; may accompany a partial block.
+
+; Direct GTIA players: three vertical progress marks, with all PM DMA off.
+
+HPOSP0				equ	$d000
+SIZEP0				equ	$d008
+GRAFP0				equ	$d00d
+GRAFM				equ	$d011
+GRACTL				equ	$d01d
+PCOLR0				equ	$02c0 ; OS shadows for COLPM0-3.
+GPRIOR				equ	$026f ; OS shadow for PRIOR.
+progress_left			equ	64
+progress_width			equ	128
+progress_read_color		equ	$ca ; Green: disk -> FDA.
+progress_write_color		equ	$26 ; Red-orange on PAL: FDA -> disk.
+
+; SIO device control block. These are OS field names, relative to the DCB.
+; Word fields are little endian; DAUX1/DAUX2 hold the sector number for R/W.
+
+DCB				equ	$0300		; DCB = disk_control_block; base of the 12-byte SIO block.
+ddevic				equ	DCB+0		; Device class ID; $31 selects disk drives.
+dunit				equ	DCB+1		; Device unit number, starting at 1.
+dcomnd				equ	DCB+2		; SIO command byte.
+dstats				equ	DCB+3		; Transfer direction on entry, status on return.
+dbuflo				equ	DCB+4		; Transfer buffer address, low byte.
+dbufhi				equ	DCB+5		; Transfer buffer address, high byte.
+dtimlo				equ	DCB+6		; SIO timeout.
+dbytlo				equ	DCB+8		; Transfer byte count, low byte.
+dbythi				equ	DCB+9		; Transfer byte count, high byte.
+daux1				equ	DCB+10		; Command parameter / sector number, low byte.
+daux2				equ	DCB+11		; Command parameter / sector number, high byte.
+
+; IOCB #1: the single channel used for archive files and directory reads.
+; These are direct field addresses. Buffer and length are little-endian words.
+
+file_io_index			equ	$10 ; Value passed in X to CIO: channel #1 times 16.
+file_io_command			equ	$0352 ; CIO command byte (ICCOM).
+file_io_buffer			equ	$0354 ; Filename or data buffer pointer (ICBAL/ICBAH).
+file_io_length			equ	$0358 ; Requested/actual transfer length (ICBLL/ICBLH).
+file_io_mode			equ	$035a ; OPEN access mode (ICAX1).
+
+; IOCB #0: used only to reopen the E: screen editor when returning to DOS.
+
+editor_io_command		equ	$0342 ; CIO command byte (ICCOM).
+editor_io_buffer		equ	$0344 ; Pointer to the E: device name (ICBAL/ICBAH).
+editor_io_mode			equ	$034a ; OPEN access mode (ICAX1).
+editor_io_aux2			equ	$034b ; Second OPEN parameter (ICAX2).
+
+; Zero-page workspace: $80-$9C (uninitialized, no bytes stored in the XEX)
+
+				org	$0080
+
+directory_top_ptr		.ds	2 ; Pointer to the first visible directory record.
+directory_read_ptr		.ds	2 ; Directory record pointer used while drawing a page.
+scratch_byte			.ds	1 ; Shared scratch: codec byte, saved X, or display-table offset.
+work_count			.ds	1 ; RLE run length / frequency low byte / high packed-BCD byte.
+work_aux			.ds	1 ; Frequency high byte / low packed-BCD byte.
+work_word			.ds	2 ; Shared word: encode marker in low byte, or BCD conversion input.
+sector_size			.ds	2 ; Normal sector length, little endian; boot sectors override it.
+disk_sector_count		.ds	2 ; Number of sectors on the disk; sectors are numbered from 1.
+bytes_read			.ds	3 ; 24-bit input byte counter, little endian.
+bytes_written			.ds	3 ; 24-bit output byte counter, little endian.
+io_saved_x			.ds	1 ; X saved by buffered byte I/O.
+io_saved_y			.ds	1 ; Y saved by buffered byte I/O.
+sector_gain_count		.ds	1 ; Gain-display counter; raw path stores sector length minus one.
+file_buffer_capacity		.ds	2 ; Capacity of the archive buffer: file_buffer_limit minus OS MEMLO.
+file_buffer_ptr			.ds	2 ; Next archive byte to read/write in the RAM buffer.
+disk_checksum			.ds	2 ; 16-bit additive checksum of uncompressed disk bytes.
+rle_marker			.ds	1 ; RLE escape byte for the sector being decoded.
+zero_page_end			equ	*
+
+				org	$9f00
+
+; Directory workspace and shared archive-buffer boundary
+
+directory_buffer		.ds	$500 ; $9F00-$A3FF directory workspace; shared with the archive buffer.
+os_memlo			equ	$2e7 ; OS MEMLO variable, not a private allocation.
+file_buffer_limit		equ	* ; Exclusive upper bound of the archive buffer.
+
+				icl	'src/fda_screen_layout.xsm'
+
+; Display data and keyboard/menu helpers
+
+onoff_text_reversed		dta	c'FFO  NO '
+signature_reversed		dta	c'0.1ADF'
+
+display_list			dta	$70,$70,$70,$42
+screen_lms			dta	a(screen_layout) ; ANTIC LMS operand for the main screen.
+:screen_rows-1			dta	$02
+				dta	$20,$42
+message_lms			dta	a(msg_welcome) ; ANTIC LMS operand selecting the current status-message row.
+
+				dta	$70,$70,$4f,a(sector_buffer),$0f,$0f,$0f,$0f,$0f,$0f,$0f
+
+				dta	b($41),a(display_list)
+
+screen_colors			dta	b($00),b($0a),b($04),b($00),b($00)
+
+; Show prompts even with Screen OFF, hiding the progress marks temporarily.
+; Restore DMA and marks on exit; wait for VBI before drawing over a blank screen.
+; Return a fresh translated key in A, preserving X/Y. Immediate operands save
+; the DMA setting and caller's Y; click_speaker preserves the translated key.
+
+wait_key			lda	$22f
+				sta	?restore_dma+1
+				lda	#0
+				jsr	draw_progress
+				lda	#$21
+				sta	$22f
+				jsr	wait_frame
+				sty	?restore_y+1
+				ldy	#$ff
+				sty	$2fc
+?poll_keyboard			ldy	$2fc
+				iny
+				beq	?poll_keyboard
+				dey
+				lda	($79),y
+?restore_y			ldy	#0
+				jsr	click_speaker
+				pha
+?restore_dma			lda	#$21
+				sta	$22f
+				jsr	wait_frame
+				lda	progress_shape
+				jsr	draw_progress
+				pla
+				rts
+
+; Console-speaker click. Preserves A and Y using immediate operands in RAM.
+; The pulse loop waits on VCOUNT; X is untouched.
+
+click_speaker			sty	?restore_y+1
+				sta	?restore_a+1
+				ldy	#$7f
+?pulse				sty	$d01f
+				lda	$d40b
+?wait_scanline			cmp	$d40b
+				beq	?wait_scanline
+				dey
+				dey
+				dey
+				dey
+				bpl	?pulse
+?restore_y			ldy	#0
+?restore_a			lda	#0
+				rts
+
+; Locate a character: X = column, Y = row; result is the pointer at $64/$65.
+; Rows have 32 bytes. Y is consumed. The final column addition falls through
+; to add_screen_offset, which is also called by the row loop.
+
+screen_address			lda	<screen_layout
+				sta	$64
+				lda	>screen_layout
+				sta	$65
+				tya
+				beq	?add_column
+?add_row			lda	#$20
+				jsr	add_screen_offset
+				dey
+				bne	?add_row
+?add_column			txa
+
+; Add unsigned A to the 16-bit screen pointer at $64/$65.
+
+add_screen_offset		clc
+				adc	$64
+				sta	$64
+				bcc	?done
+				inc	$65
+?done				rts
+
+; Advance the screen pointer by one 32-byte row (tail call).
+
+next_screen_row			lda	#$20
+				bne	add_screen_offset
+
+; Toggle inverse video on the selected main-menu text.
+; Stop at a frame/control glyph or the right-hand separator.
+
+invert_menu_item		ldx	#1
+				lda	menu_selection
+				clc
+				adc	#$9
+				tay
+				jsr	screen_address
+				ldy	#0
+?character			lda	($64),y
+				cmp	#32
+				bcc	?done
+				cmp	#'|'
+				beq	?done
+				eor	#$80
+				sta	($64),y
+				iny
+				bne	?character
+?done				rts
+
+; Draw OFF/ON at X = column, Y = row, selected by A = 0/1.
+; The table is reversed because the three output positions are filled backwards.
+
+draw_on_off			asl	@
+				asl	@
+				pha
+				jsr	screen_address
+				pla
+				tax
+				ldy	#2
+?character			lda	onoff_text_reversed,x
+				sta	($64),y
+				inx
+				dey
+				bpl	?character
+				rts
+
+; Wait for the OS frame clock at $14 to change. A is clobbered.
+
+wait_frame			lda	$14
+?wait_tick			cmp	$14
+				beq	?wait_tick
+				rts
+
+; RUN entry: install the display, seed the sector preview, rearrange ROM glyphs,
+; calculate archive-buffer capacity from MEMLO, and retain the original IRQ.
+; The archive buffer ends below the screen; the font remains at $BC00.
+
+start_program			sei
+				inc	$d40e
+?wait_top			ldx	$d40b
+				bne	?wait_top
+				stx	$d400
+				stx	menu_selection
+?copy_font			lda	$e000,x
+				sta	font_buffer+$100,x
+				lda	$e100,x
+				sta	font_buffer+$200,x
+				lda	$e200,x
+				sta	font_buffer,x
+				lda	$e300,x
+				sta	font_buffer+$300,x
+
+; Initialize all eight 32-byte preview scanlines before enabling screen DMA.
+; Alternate $55/$AA rows across $0400-$04FF; disk I/O replaces this pattern.
+
+				txa
+				and	#$20
+				beq	?preview_even_row
+				lda	#$aa
+				bne	?preview_byte
+?preview_even_row		lda	#$55
+?preview_byte			sta	sector_buffer,x
+				inx
+				bne	?copy_font
+
+; Keep the OS-installed vectors instead of copying an OS-revision-specific
+; ROM table. The optional TOMS handler chains to the saved IRQ vector.
+
+				ldx	$216
+				ldy	$217
+				stx	toms_irq?chain_irq+1
+				sty	toms_irq?chain_irq+2
+				ldx	<display_list
+				ldy	>display_list
+				stx	$230
+				sty	$231
+				ldy	#4
+?copy_colors			lda	screen_colors,y
+				sta	$2c4,y
+				dey
+				bpl	?copy_colors
+				sec
+				lda	<file_buffer_limit
+				sbc	os_memlo
+				sta	file_buffer_capacity
+				lda	>file_buffer_limit
+				sbc	os_memlo+1
+				sta	file_buffer_capacity+1
+				lda	>font_buffer
+				sta	$2f4
+				lda	#$21
+				sta	$22f
+				dec	$d40e
+				cli
+				jsr	play_completion_tone
+
+; Main menu: =/- move the selection; shortcuts run their command immediately.
+; The JSR target is patched from menu_handlers. menu_stack_pointer lets a deep
+; codec/I/O error discard nested return addresses and recover at this menu.
+
+main_menu			ldx	<msg_menu
+				ldy	>msg_menu
+				stx	message_lms
+				sty	message_lms+1
+
+?read_key			jsr	wait_key
+				cmp	#'='
+				beq	?move_down
+				cmp	#'-'
+				beq	?move_up
+				cmp	#$9b
+				beq	?dispatch
+				ldx	#menu_item_count-1
+?find_shortcut			cmp	menu_keys,x
+				beq	?select_item
+				dex
+				bpl	?find_shortcut
+				bmi	?read_key
+?select_item			txa
+				pha
+				jsr	wait_frame
+				jsr	invert_menu_item
+				pla
+				sta	menu_selection
+				jsr	invert_menu_item
+
+?dispatch			lda	menu_selection
+				asl	@
+				tax
+				lda	menu_handlers,x
+				sta	?call_handler+1
+				lda	menu_handlers+1,x
+				sta	?call_handler+2
+
+; Unwind any nested I/O failure to the menu, not to an inner codec loop.
+
+				tsx
+				stx	menu_stack_pointer
+?call_handler			jsr	$ffff
+				jmp	main_menu
+?move_down			lda	menu_selection
+				cmp	#menu_item_count-1
+				beq	?read_key
+				jsr	invert_menu_item
+				inc	menu_selection
+				jsr	invert_menu_item
+				jmp	?read_key
+?move_up			lda	menu_selection
+				beq	?read_key
+				jsr	invert_menu_item
+				dec	menu_selection
+				jsr	invert_menu_item
+				jmp	?read_key
+?return				rts
+
+; Menu dispatch table and option handlers
+
+menu_handlers			dta	a(create_archive),a(restore_archive),a(next_source_drive),a(next_destination_drive),a(browse_directory)
+				dta	a(toggle_compression),a(toggle_toms),a(select_toms_drives),a(toggle_screen_output),a(cycle_format_mode),a(confirm_exit)
+
+; Cycle the source drive through ASCII digits 1..8 and update its display.
+
+next_source_drive		ldx	#18
+				ldy	#7
+				jsr	screen_address
+				lda	source_drive
+				and	#7
+				ora	#$30
+				sta	source_drive
+				inc	source_drive
+				ldy	#0
+				lda	source_drive
+				sta	($64),y
+				rts
+source_drive			dta	c'1' ; ASCII drive digit, initially D1.
+
+; Cycle the destination drive through ASCII digits 1..8 and update its display.
+
+next_destination_drive		ldx	#28
+				ldy	#7
+				jsr	screen_address
+				lda	destination_drive
+				and	#7
+				ora	#$30
+				sta	destination_drive
+				inc	destination_drive
+				ldy	#0
+				lda	destination_drive
+				sta	($64),y
+				rts
+destination_drive		dta	c'1' ; ASCII drive digit, initially D1.
+
+; Toggle compression, then fall through to the common setting/display entry.
+
+toggle_compression		lda	compression_enabled
+				eor	#1
+
+; Set compression from A (0/1); also used when reading an archive header.
+
+set_compression			sta	compression_enabled
+				ldx	#28
+				ldy	#5
+				jmp	draw_on_off
+compression_enabled		dta	b(1) ; 0 = raw sectors, 1 = RLE / zero-sector encoding.
+
+; Edit the saved drive mask without changing the global Toms ON/OFF switch.
+; Digits 1..8 toggle drives; RETURN finishes. This menu row is already inverse.
+; The mask is the IRQ's AND immediate operand, updated with one atomic store.
+
+select_toms_drives		ldx	<msg_toms_drives
+				ldy	>msg_toms_drives
+				stx	message_lms
+				sty	message_lms+1
+?read_key			jsr	wait_key
+				cmp	#$9b
+				beq	?done
+				cmp	#'1'
+				bcc	?read_key
+				cmp	#'9'
+				bcs	?read_key
+				sec
+				sbc	#'1'
+				tax
+				lda	toms_drive_bits,x
+				eor	toms_drive_mask
+				sta	toms_drive_mask
+				and	toms_drive_bits,x
+				beq	?disabled
+				txa
+				clc
+				adc	#'1'
+				bne	?draw
+?disabled			lda	#'-'
+?draw				ora	#$80
+				sta	toms_drives_value,x
+				jmp	?read_key
+?done				rts
+
+; Toggle the optional TOMS IRQ hook and update its ON/OFF field.
+; The saved original IRQ target is stored in toms_irq?chain_irq.
+
+toggle_toms			lda	toms_enabled
+				eor	#1
+				sta	toms_enabled
+				ldx	#18
+				ldy	#5
+				jsr	draw_on_off
+				ldx	<toms_irq
+				ldy	>toms_irq
+				lda	toms_enabled
+				bne	?install_irq
+				ldx	toms_irq?chain_irq+1
+				ldy	toms_irq?chain_irq+2
+?install_irq			stx	$216
+				sty	$217
+				rts
+toms_enabled			dta	b(0) ; Optional TOMS serial IRQ handler; initially disabled.
+
+; Legacy TOMS serial IRQ hook. PHA matches the OS interrupt-handler convention.
+; Handles serial input through the OS vector and adjusts output timing, then
+; chains to the saved IRQ handler. Explicit format modes override the drive
+; selector for command ! only; normal sector I/O keeps the Toms setting.
+
+toms_irq			pha
+				lda	#$20
+				bit	$d20e
+				bne	?check_output_ready
+				eor	#$ff
+				sta	$d20e
+				lda	$10
+				sta	$d20e
+				jmp	($20a)
+?check_output_ready		lsr	@
+				bit	$d20e
+				bne	?check_output_complete
+				lsr	@
+				bit	$d303
+				bne	?exit_irq
+				lda	$23b
+				cmp	#'!'
+				bne	?check_drive
+				lda	format_mode
+				beq	?check_drive
+				cmp	#2
+				beq	?mark_turbo
+				bne	?exit_irq
+?check_drive			lda	$23a
+				cmp	#$31
+				bcc	?exit_irq
+				cmp	#$39
+				bcs	?exit_irq
+				stx	?restore_x+1
+				tax
+				lda	toms_drive_bits-$31,x
+?drive_mask			and	#1 ; One bit per D1..D8; default D1, even with Toms OFF.
+				cmp	#1 ; Carry holds the decision across restoring X.
+?restore_x			ldx	#0
+				bcc	?exit_irq
+?mark_turbo			lda	$23d
+				ora	#$80
+				sta	$23d
+				bmi	?exit_irq
+?check_output_complete		lsr	@
+				bit	$10
+				beq	?exit_irq
+				bit	$d20e
+				bne	?exit_irq
+				lda	$3b
+				beq	?exit_irq
+				lda	$23d
+				bpl	?exit_irq
+				lda	#6
+				sta	$d204
+?exit_irq			pla
+?chain_irq			jmp	$ffff
+
+; No shifts/loops in IRQ. Only the command-frame path consults this mask.
+; X is restored through an immediate operand; Y is never touched.
+
+toms_drive_mask			equ	toms_irq?drive_mask+1
+toms_drive_bits			dta	1,2,4,8,16,32,64,128
+
+; Cycle AUTO -> NORMAL -> TURBO. Only restoring an archive uses this setting.
+; Explicit modes always format; AUTO retains the geometry/readability shortcut.
+
+cycle_format_mode		inc	format_mode
+				lda	format_mode
+				cmp	#3
+				bcc	?draw
+				lda	#0
+				sta	format_mode
+?draw				asl	@
+				adc	format_mode ; C=0 after ASL: three times the mode.
+				asl	@
+				tax
+				ldy	#0
+?character			lda	format_mode_text,x
+				sta	format_value,y
+				inx
+				iny
+				cpy	#6
+				bne	?character
+				rts
+format_mode			dta	0 ; 0=AUTO, 1=NORMAL, 2=TURBO (TOMS protocol).
+format_mode_text		dta	c' AUTO NORMAL TURBO'
+
+; Call format SIO with a temporary IRQ hook for explicit NORMAL/TURBO.
+; Save the current vector on the stack, so sector writes retain Toms ON/OFF.
+; Restore it even after an SIO error; preserve returned Y and status flags.
+
+format_disk_sio			lda	format_mode
+				bne	?override_irq
+				jmp	sio_vector
+?override_irq			lda	$216
+				pha
+				lda	$217
+				pha
+				sei
+				lda	<toms_irq
+				sta	$216
+				lda	>toms_irq
+				sta	$217
+				cli
+				jsr	sio_vector
+				php
+				sei
+				pla
+				tax
+				pla
+				sta	$217
+				pla
+				sta	$216
+				txa
+				pha
+				plp
+				rts
+
+; Toggle display DMA during packing and restoring. Menus/prompts stay visible.
+
+toggle_screen_output		lda	screen_enabled
+				eor	#1
+				sta	screen_enabled
+				ldx	#28
+				ldy	#11
+				jmp	draw_on_off
+screen_enabled			dta	b(1) ; Keep display DMA enabled during archive transfers.
+
+; Apply Screen ON/OFF before transfer work. Preserve X/Y; clobber A.
+; On restore this precedes the first archive-buffer read, after header validation.
+; Wait for VBI to copy the DMA shadow to ANTIC before processing data.
+
+set_transfer_display		lda	screen_enabled
+				beq	?apply
+				lda	#$21
+?apply				sta	$22f
+				jmp	wait_frame
+
+; Screen OFF transfer progress: P1/P2 mark sector 0/end; P0 moves on top.
+; A = P0 color: green for reading a disk, red for writing a disk.
+; No PM buffer, DMA or raster interrupt. GRACTL=0 prevents DMA latching;
+; direct GRAFP writes persist on every scanline, so clear them to hide bars.
+; Preserve the OS color/priority shadows for the return to menus/DOS.
+
+start_transfer_progress		sta	progress_colors
+				lda	screen_enabled
+				bne	?done
+				ldx	#2
+?player				lda	PCOLR0,x
+				sta	progress_saved_colors,x
+				lda	progress_colors,x
+				sta	PCOLR0,x
+				lda	#0
+				sta	SIZEP0,x
+				dex
+				bpl	?player
+				lda	GPRIOR
+				sta	progress_saved_priority
+				lda	#0
+				sta	GPRIOR
+				sta	GRACTL
+				sta	GRAFP0+3
+				sta	GRAFM
+				sta	progress_remainder
+				sta	progress_remainder+1
+				lda	#progress_left
+				sta	HPOSP0
+				sta	HPOSP0+1
+				sta	progress_position
+				lda	#progress_left+progress_width
+				sta	HPOSP0+2
+				lda	#$c0
+				sta	progress_shape
+				jsr	wait_frame
+				lda	progress_shape
+				jsr	draw_progress
+?done				rts
+
+; A = graphics byte for all three players; zero hides them. Preserve X/Y.
+
+draw_progress			sta	GRAFP0
+				sta	GRAFP0+1
+				sta	GRAFP0+2
+				rts
+
+; Called once per successfully read/written disk sector, never for a retry.
+; HPOS = left + floor(completed_sectors * width / disk_sector_count).
+; Accumulate the fractional remainder instead of dividing every sector.
+; All supported disks have more sectors than the width: at most one step.
+; Preserve X/Y; clobber A. No frame wait on either sector-transfer path.
+
+advance_transfer_progress	lda	progress_shape
+				beq	?done
+				clc
+				lda	progress_remainder
+				adc	#progress_width
+				sta	progress_remainder
+				lda	progress_remainder+1
+				adc	#0
+				sta	progress_remainder+1
+				cmp	disk_sector_count+1
+				bcc	?done
+				bne	?step
+				lda	progress_remainder
+				cmp	disk_sector_count
+				bcc	?done
+?step				sec
+				lda	progress_remainder
+				sbc	disk_sector_count
+				sta	progress_remainder
+				lda	progress_remainder+1
+				sbc	disk_sector_count+1
+				sta	progress_remainder+1
+				inc	progress_position
+				lda	progress_position
+				sta	HPOSP0
+?done				rts
+
+; Finish/abort: remove progress marks, restore colors and make the UI visible.
+
+finish_transfer_display		lda	progress_shape
+				beq	?screen_on
+				lda	#0
+				sta	progress_shape
+				jsr	draw_progress
+				ldx	#2
+?color				lda	progress_saved_colors,x
+				sta	PCOLR0,x
+				dex
+				bpl	?color
+				lda	progress_saved_priority
+				sta	GPRIOR
+?screen_on			lda	#$21
+				sta	$22f
+				rts
+
+progress_shape			dta	0 ; $C0 while transferring with Screen OFF, zero otherwise.
+progress_position		.ds	1 ; Current HPOSP0; GTIA registers cannot be read back.
+progress_remainder		.ds	2 ; Fractional progress numerator, little endian.
+progress_saved_colors		.ds	3
+progress_saved_priority		.ds	1
+progress_colors			dta	progress_write_color,$08,$08 ; Operation color; grey endpoints.
+
+; Ask for confirmation before leaving. Save the current message pointer in
+; immediate operands so cancelling restores the previous status row.
+
+confirm_exit			ldx	message_lms
+				ldy	message_lms+1
+				stx	?restore_message_lo+1
+				sty	?restore_message_hi+1
+				ldx	<msg_confirm_exit
+				ldy	>msg_confirm_exit
+				stx	message_lms
+				sty	message_lms+1
+				jsr	alert_and_wait
+				cmp	#'y'
+				beq	exit_to_dos
+?restore_message_lo		ldx	#0
+?restore_message_hi		ldy	#0
+				stx	message_lms
+				sty	message_lms+1
+				rts
+
+; Restore the original IRQ, reopen the screen editor through IOCB #0,
+; and return through DOSVEC. No private ROM routine addresses are assumed.
+
+exit_to_dos			ldx	#0
+				stx	$2a
+				stx	$2b
+				dex
+				stx	$2fc
+
+; Restore the IRQ handler and reopen E: through CIO. $E400 is a table of
+; handler addresses minus one, not an executable JSR entry point.
+
+				ldx	toms_irq?chain_irq+1
+				ldy	toms_irq?chain_irq+2
+				stx	$216
+				sty	$217
+				ldx	#0
+				lda	#12
+				sta	editor_io_command
+				jsr	cio_vector
+				lda	<editor_device_name
+				sta	editor_io_buffer
+				lda	>editor_device_name
+				sta	editor_io_buffer+1
+				lda	#12
+				sta	editor_io_mode
+				lda	#0
+				sta	editor_io_aux2
+				lda	#3
+				sta	editor_io_command
+				ldx	#0
+				jsr	cio_vector
+				jmp	($0a)
+editor_device_name		dta	c'E:',b($9b)
+
+; Read a DOS directory through IOCB #1 and browse ten visible rows.
+; Uses directory_buffer at $9F00, overlapping the archive buffer: menu commands
+; are mutually exclusive, so no archive transfer is active while browsing.
+
+browse_directory		ldx	<msg_choose_drive
+				ldy	>msg_choose_drive
+				stx	message_lms
+				sty	message_lms+1
+				jsr	swap_directory_window
+				ldx	#5
+				ldy	#4
+				jsr	screen_address
+?choose_drive			jsr	wait_key
+				cmp	#'1'
+				bcc	?choose_drive
+				cmp	#'9'
+				bcs	?choose_drive
+				ldy	#2
+				sta	($64),y
+				sta	directory_pattern+1
+				jsr	close_file
+				ldx	<directory_pattern
+				ldy	>directory_pattern
+				lda	#6
+				jsr	open_file
+				bpl	?directory_open
+				jsr	show_io_error
+				jmp	?close_listing
+?directory_open			jsr	reset_directory_ptr
+				lda	#0
+				sta	directory_entries
+				sta	scratch_byte
+				sta	directory_selection
+				sta	directory_scroll
+
+?read_record			lda	#$5
+				sta	file_io_command
+				ldx	directory_top_ptr
+				ldy	directory_top_ptr+1
+				stx	file_io_buffer
+				sty	file_io_buffer+1
+				ldx	#20
+				ldy	#0
+				stx	file_io_length
+				sty	file_io_length+1
+				ldx	#file_io_index
+				jsr	cio_vector
+				bmi	?show_listing
+				lda	file_io_length
+				sta	directory_stride
+				ldx	<directory_top_ptr
+				jsr	advance_directory_ptr
+				inc	directory_entries
+				jmp	?read_record
+
+?show_listing			jsr	reset_directory_ptr
+				ldx	<msg_directory_keys
+				ldy	>msg_directory_keys
+				stx	message_lms
+				sty	message_lms+1
+				inc	directory_stride
+				jsr	draw_directory_page
+				jsr	invert_directory_row
+				dec	directory_entries
+
+?read_key			jsr	wait_key
+				cmp	#'='
+				beq	?move_down
+				cmp	#'-'
+				beq	?move_up
+				cmp	#$9b
+				beq	?leave
+				cmp	#$1b
+				bne	?read_key
+?leave				jmp	?close_listing
+
+?move_down			lda	directory_selection
+				cmp	directory_entries
+				bcs	?read_key
+				cmp	#$9
+				bcs	?scroll_down
+				jsr	invert_directory_row
+				inc	directory_selection
+?highlight_row			jsr	invert_directory_row
+				jmp	?read_key
+?scroll_down			lda	directory_entries
+				sec
+				sbc	#$0a
+				cmp	directory_scroll
+				bcc	?read_key
+				inc	directory_scroll
+				ldx	<directory_top_ptr
+				jsr	advance_directory_ptr
+				jsr	draw_directory_page
+				jmp	?highlight_row
+
+?move_up			lda	directory_selection
+				beq	?scroll_up
+				jsr	invert_directory_row
+				dec	directory_selection
+				jmp	?highlight_row
+?scroll_up			lda	directory_scroll
+				beq	?read_key
+				dec	directory_scroll
+				lda	directory_top_ptr
+				sec
+				sbc	directory_stride
+				sta	directory_top_ptr
+				bcs	?redraw_scrolled_up
+				dec	directory_top_ptr+1
+?redraw_scrolled_up		jsr	draw_directory_page
+				jmp	?highlight_row
+?close_listing			jsr	close_file
+				ldx	#5
+				ldy	#4
+				jsr	screen_address
+				ldy	#$2
+				lda	#'?'
+				sta	($64),y
+				ldx	#6
+				ldy	#5
+				jsr	screen_address
+				ldx	#$9
+?clear_row			ldy	#$11
+				lda	#$20
+?clear_character		sta	($64),y
+				dey
+				bpl	?clear_character
+				jsr	next_screen_row
+				dex
+				bpl	?clear_row
+				jmp	swap_directory_window
+
+; Advance a zero-page pointer by directory_stride. X = pointer's ZP address.
+
+advance_directory_ptr		clc
+				lda	directory_stride
+				adc	$00,x
+				sta	$00,x
+				bcc	?done
+				inc	$01,x
+?done				rts
+
+; Reset directory_top_ptr to the directory workspace.
+
+reset_directory_ptr		ldx	<directory_buffer
+				ldy	>directory_buffer
+				stx	directory_top_ptr
+				sty	directory_top_ptr+1
+				rts
+
+; Toggle inverse video on the highlighted 18-character directory row.
+
+invert_directory_row		ldx	#6
+				lda	directory_selection
+				clc
+				adc	#5
+				tay
+				jsr	screen_address
+				ldy	#$11
+?character			lda	($64),y
+				eor	#$80
+				sta	($64),y
+				dey
+				bpl	?character
+				rts
+
+; Render up to ten records from directory_top_ptr, padding each with spaces.
+; Uses directory_read_ptr and directory_rows_left; preserves directory_top_ptr.
+
+draw_directory_page		ldx	#6
+				ldy	#5
+				jsr	screen_address
+				ldx	directory_top_ptr
+				ldy	directory_top_ptr+1
+				stx	directory_read_ptr
+				sty	directory_read_ptr+1
+				ldx	directory_entries
+				dex
+				txa
+				cmp	#$9
+				bcc	?store_row_count
+				lda	#9
+?store_row_count		sta	directory_rows_left
+?row				ldy	#0
+?character			lda	(directory_read_ptr),y
+				cmp	#$9b
+				beq	?pad_row
+				sta	($64),y
+				iny
+				bne	?character
+?pad_row			lda	#$20
+?space				cpy	#$12
+				bcs	?next_row
+				sta	($64),y
+				iny
+				bne	?space
+?next_row			jsr	next_screen_row
+				ldx	<directory_read_ptr
+				jsr	advance_directory_ptr
+				dec	directory_rows_left
+				bpl	?row
+				rts
+
+; Show a decimal CIO/SIO error supplied in Y, then fall through to the alert.
+; uint16_to_bcd returns packed digits in work_count/work_aux.
+
+show_io_error			tya
+				tax
+				ldy	#0
+				jsr	uint16_to_bcd
+				ldx	<msg_io_error
+				ldy	>msg_io_error
+				stx	message_lms
+				sty	message_lms+1
+				ldx	<msg_io_error+20
+				ldy	>msg_io_error+20
+				stx	$64
+				sty	$65
+				ldy	#0
+				lda	work_count
+				jsr	print_hex_digit
+				lda	work_aux
+				jsr	print_hex_byte
+				ldy	#2
+?invert_digits			lda	($64),y
+				ora	#$80
+				sta	($64),y
+				dey
+				bpl	?invert_digits
+
+; Repeated console-speaker clicks, then a fresh-key wait. Returns the key in A.
+
+alert_and_wait			ldy	#$7f
+?click				jsr	click_speaker
+				dey
+				bpl	?click
+				jmp	wait_key
+
+; Open IOCB #1. X/Y = filename pointer (low/high), A = CIO access mode.
+; Returns the CIO status in Y and its sign flag; callers must check errors.
+
+open_file			stx	file_io_buffer
+				sty	file_io_buffer+1
+				sta	file_io_mode
+				lda	#$03
+				sta	file_io_command
+
+; Invoke CIO for IOCB #1; OPEN and CLOSE share this tail call.
+
+call_file_cio			ldx	#file_io_index
+				jmp	cio_vector
+
+; Close IOCB #1. Keep CIO's status: the final write may fail during CLOSE.
+
+close_file			lda	#$0c
+				sta	file_io_command
+				jmp	call_file_cio
+
+; Swap the 20x12 directory window with the corresponding main-screen region.
+; Calling twice restores both the original screen and the window contents.
+
+swap_directory_window		ldx	#5
+				ldy	#4
+				jsr	screen_address
+				ldx	#0
+?row				ldy	#0
+?character			lda	directory_window,x
+				sta	scratch_byte
+				lda	($64),y
+				sta	directory_window,x
+				lda	scratch_byte
+				sta	($64),y
+				inx
+				iny
+				cpy	#$14
+				bne	?character
+				jsr	next_screen_row
+				cpx	#$f0
+				bcc	?row
+				rts
+
+; Disk geometry tables and immutable SIO command template
+
+density_names			dta	c'SingleMediumDouble 360   720  '
+disk_sector_counts		dta	a($2d0),a($410),a($2d0),a($5a0),a($b40)
+
+percom_dcb_template		dta	b($31),b($01),c'N',b($40),a(sector_buffer),a($0006)
+				dta	a($000c),a(0)
+
+; Create FDA from a disk. Header: "FDA1.0", density byte, compression flag.
+; Each sector starts with a tag: 0 = all zero, 1 = raw, 2..255 = RLE marker.
+; The last two bytes are the little-endian sum of all uncompressed disk bytes.
+; On a single drive, buffered output requests source/destination disk swaps.
+; Internal codec labels are branches within this operation, not JSR procedures.
+
+create_archive			lda	#0
+				jsr	set_filename_prompt
+				jsr	prompt_filename
+				bcc	?filename_ready
+				rts
+?filename_ready			lda	source_drive
+				cmp	destination_drive
+				bne	?open_destination
+				ldx	<msg_insert_destination
+				ldy	>msg_insert_destination
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+?open_destination		lda	destination_drive
+				jsr	wait_writable_disk
+				ldx	<archive_path
+				ldy	>archive_path
+				lda	#8
+				jsr	open_file
+				bpl	?request_source
+				jmp	abort_io_error
+?request_source			lda	destination_drive
+				cmp	source_drive
+				bne	?read_geometry
+				ldx	<msg_insert_source
+				ldy	>msg_insert_source
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+
+; Read the source drive PERCOM before selecting an FDA density code.
+
+?read_geometry			jsr	reset_file_buffer_ptr
+				lda	#0
+				sta	$41
+				jsr	setup_percom_command
+				stx	density_index
+				lda	source_drive
+				sec
+				sbc	#$30
+				sta	dunit
+				jsr	sio_read_retry
+				bpl	?geometry_read
+				jmp	abort_io_error
+?geometry_read			inc	$41
+				lda	sector_buffer+6
+				bne	?detect_double_density
+				ldx	#0
+				lda	sector_buffer+3
+				cmp	#26
+				bne	?store_128_density
+				inx
+?store_128_density		jmp	?store_density
+?detect_double_density		cmp	#2
+				bcs	?unsupported_geometry
+				ldx	#4
+				lda	sector_buffer
+				cmp	#80
+				beq	?store_density
+?detect_sides			lda	sector_buffer+4
+				bne	?select_double_density
+				dex
+?select_double_density		dex
+?store_density			stx	density_index
+				jmp	?write_header
+?unsupported_geometry		ldx	<msg_bad_geometry
+				ldy	>msg_bad_geometry
+				stx	message_lms
+				sty	message_lms+1
+				jsr	alert_and_wait
+				jmp	close_file
+?write_header			jsr	show_geometry
+				jsr	reset_transfer
+				lda	#'R'
+				sta	dcomnd
+				ldx	<msg_reading
+				ldy	>msg_reading
+				stx	message_lms
+				sty	message_lms+1
+				ldx	#5
+
+; The signature is stored reversed and emitted from index 5 down to 0.
+
+?signature_byte			lda	signature_reversed,x
+				jsr	write_archive_byte
+				dex
+				bpl	?signature_byte
+
+				lda	density_index
+				jsr	write_archive_byte
+				lda	compression_enabled
+				jsr	write_archive_byte
+
+				jsr	set_transfer_display
+				lda	#progress_read_color
+				jsr	start_transfer_progress
+
+; Boot sectors 1..3 use 128 bytes even on a 256-byte-sector disk.
+
+?next_sector			ldx	sector_size
+				ldy	sector_size+1
+				stx	dbytlo
+				sty	dbythi
+				lda	daux2
+				bne	?read_sector
+				lda	daux1
+				cmp	#4
+				bcs	?read_sector
+				ldx	#$80
+				ldy	#$00
+				stx	dbytlo
+				sty	dbythi
+?read_sector			jsr	sio_read_retry
+				bpl	?sector_read
+				jmp	abort_io_error
+?sector_read			jsr	advance_transfer_progress
+				lda	dbytlo
+				beq	?carry_input_count
+				clc
+				adc	bytes_read
+				sta	bytes_read
+				bcc	?update_input_count
+?carry_input_count		inc	bytes_read+1
+				bne	?update_input_count
+				inc	bytes_read+2
+?update_input_count		jsr	show_bytes_read
+				lda	compression_enabled
+				bne	?encode_sector
+
+; FDA sectors always have a tag, including Pack OFF (as in the old XEX).
+
+				lda	#1
+				jsr	write_archive_byte
+
+; Raw fallback: the histogram already counted the checksum when Pack is ON.
+
+?raw_sector			ldy	#0
+?raw_byte			lda	sector_buffer,y
+				sta	scratch_byte
+
+; With Pack ON the histogram has already included this raw sector.
+
+				lda	compression_enabled
+				bne	?emit_raw_byte
+				lda	scratch_byte
+				clc
+				adc	disk_checksum
+				sta	disk_checksum
+				bcc	?emit_raw_byte
+				inc	disk_checksum+1
+?emit_raw_byte			lda	scratch_byte
+				jsr	write_archive_byte
+				iny
+				cpy	dbytlo
+				bne	?raw_byte
+				dey
+				sty	sector_gain_count
+				jmp	?sector_done
+
+; Clear the 16-bit histogram, count bytes and accumulate the checksum once.
+
+?encode_sector			ldx	#0
+				stx	sector_gain_count
+				txa
+?clear_histogram		sta	frequency_lo,x
+				sta	frequency_hi,x
+				inx
+				bne	?clear_histogram
+				tay
+?count_byte			ldx	sector_buffer,y
+				inc	frequency_lo,x
+				bne	?add_to_checksum
+				inc	frequency_hi,x
+?add_to_checksum		txa
+				clc
+				adc	disk_checksum
+				sta	disk_checksum
+				bcc	?next_histogram_byte
+				inc	disk_checksum+1
+?next_histogram_byte		iny
+				cpy	dbytlo
+				bne	?count_byte
+				lda	frequency_hi
+				cmp	dbythi
+				bne	?find_marker
+				lda	frequency_lo
+				cmp	dbytlo
+				bne	?find_marker
+				lda	#0
+				jsr	write_archive_byte
+				inc	sector_gain_count
+				jmp	?sector_done
+
+; Search marker values $FF..$02; 0 and 1 are reserved sector tags.
+
+?find_marker			dey
+				sty	work_count
+				sty	work_aux
+				sty	work_word
+				ldx	#$ff
+?check_frequency		lda	work_count
+				cmp	frequency_lo,x
+				lda	work_aux
+				sbc	frequency_hi,x
+				bcc	?next_marker
+				stx	work_word
+				lda	frequency_lo,x
+				sta	work_count
+				lda	frequency_hi,x
+				sta	work_aux
+				ora	work_count
+				beq	?write_marker
+?next_marker			dex
+				cpx	#1
+				bne	?check_frequency
+
+; No unused marker exists: emit a raw-sector tag and reuse the byte-copy path.
+
+?no_free_marker			lda	#1
+				sta	sector_gain_count
+				jsr	write_archive_byte
+				jmp	?raw_sector
+
+?write_marker			lda	work_word
+				jsr	write_archive_byte
+				ldx	#23
+				ldy	#9
+				jsr	screen_address
+				iny
+				lda	work_word
+				jsr	print_hex_byte
+
+				ldy	#1
+				sty	work_count
+				dey
+
+; Y points to the current byte; work_count includes equal look-ahead bytes.
+
+?scan_run			lda	sector_buffer,y
+				sta	scratch_byte
+				iny
+				cpy	dbytlo
+				beq	?last_run
+				cmp	sector_buffer,y
+				bne	?emit_run
+				inc	work_count
+				lda	work_count
+				cmp	#$ff
+				bne	?scan_run
+
+; Y still points to the look-ahead byte: emit only 254 consumed bytes.
+
+				dec	work_count
+?emit_run			jsr	emit_rle_run
+				jmp	?scan_run
+?last_run			jsr	emit_rle_run
+
+; Finish the sector display and continue, or emit checksum and flush the tail.
+
+?sector_done			ldx	#28
+				ldy	#9
+				jsr	screen_address
+				ldx	dbytlo
+				dex
+				txa
+				sec
+				sbc	sector_gain_count
+				jsr	print_hex_byte
+				ldx	#25
+				ldy	#3
+				jsr	screen_address
+				ldx	daux1
+				ldy	daux2
+				jsr	uint16_to_bcd
+				iny
+				lda	work_count
+				jsr	print_hex_byte
+				lda	work_aux
+				jsr	print_hex_byte
+				lda	daux1
+				cmp	disk_sector_count
+				lda	daux2
+				sbc	disk_sector_count+1
+				bcs	?write_checksum
+				inc	daux1
+				bne	?continue_sectors
+				inc	daux2
+?continue_sectors		jmp	?next_sector
+?write_checksum			lda	disk_checksum
+				jsr	write_archive_byte
+				lda	disk_checksum+1
+				jsr	write_archive_byte
+				lda	source_drive
+				cmp	destination_drive
+				bne	?flush_tail
+				ldx	<msg_insert_destination
+				ldy	>msg_insert_destination
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+?flush_tail			lda	destination_drive
+				jsr	wait_writable_disk
+				sec
+				lda	file_buffer_ptr
+				sbc	os_memlo
+				tax
+				lda	file_buffer_ptr+1
+				sbc	os_memlo+1
+				tay
+				jsr	write_file_chunk
+				bpl	?close_archive
+				jmp	abort_io_error
+?close_archive			jsr	close_file
+
+; DOS can defer the final sector/directory write until CLOSE.
+
+				bpl	?finished
+				jmp	abort_io_error
+?finished			ldx	<msg_finished
+				ldy	>msg_finished
+				stx	message_lms
+				sty	message_lms+1
+				jsr	finish_transfer_display
+				jsr	play_completion_tone
+
+; Return through the menu's JSR; jumping to main_menu leaked two stack bytes.
+
+				jmp	wait_key
+
+; Restore FDA to a disk: validate header, establish geometry, then decode
+; and write every sector. The first three sectors are always 128 bytes.
+; The byte reader may refill in the middle of an RLE token, so it preserves X/Y
+; and the active disk-write DCB. Verify the additive checksum after the last sector.
+
+restore_archive			lda	#1
+				jsr	set_filename_prompt
+				lda	source_drive
+				jsr	prompt_filename?set_drive
+				bcc	?filename_ready
+				rts
+?filename_ready			lda	source_drive
+				cmp	destination_drive
+				bne	?open_source
+				ldx	<msg_insert_source
+				ldy	>msg_insert_source
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+?open_source			ldx	<msg_reading
+				ldy	>msg_reading
+				stx	message_lms
+				sty	message_lms+1
+				ldx	<archive_path
+				ldy	>archive_path
+				lda	#4
+				jsr	open_file
+				bpl	?source_open
+				jmp	abort_io_error
+?source_open			ldx	#5
+?signature_byte			jsr	read_header_byte
+				cmp	signature_reversed,x
+				bne	?bad_header
+				dex
+				bpl	?signature_byte
+				bmi	?read_options
+?bad_header			ldx	<msg_bad_header
+				ldy	>msg_bad_header
+				stx	message_lms
+				sty	message_lms+1
+				jmp	abort_with_message
+
+; Reject unknown density/packing flags before touching the destination disk.
+
+?read_options			jsr	read_header_byte
+				cmp	#5
+				bcs	?bad_header
+				sta	density_index
+				jsr	read_header_byte
+				cmp	#2
+				bcs	?bad_header
+				jsr	set_compression
+				jsr	reset_transfer
+				jsr	show_bytes_read
+				jsr	show_bytes_written
+
+				jsr	set_transfer_display
+				lda	#progress_write_color
+				jsr	start_transfer_progress
+				jsr	refill_file_buffer
+
+				lda	source_drive
+				cmp	destination_drive
+				bne	?check_destination
+				ldx	<msg_insert_destination
+				ldy	>msg_insert_destination
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+?check_destination		lda	destination_drive
+				jsr	wait_writable_disk
+				ldx	<msg_checking_geometry
+				ldy	>msg_checking_geometry
+				stx	message_lms
+				sty	message_lms+1
+				jsr	setup_percom_command
+				lda	destination_drive
+				sec
+				sbc	#$30
+				sta	dunit
+				lda	#0
+				sta	$41
+				jsr	sio_vector
+				bpl	?geometry_read
+?geometry_error			jmp	abort_io_error
+
+; Build the requested geometry, including sides/tracks for 360/720 KB.
+
+?geometry_read			jsr	build_requested_percom
+				lda	format_mode
+				bne	?format_destination
+				ldx	#$0b
+
+; AUTO: matching PERCOM plus a readable first sector avoids reformatting.
+
+?compare_geometry		lda	sector_buffer,x
+				cmp	requested_percom,x
+				bne	?format_destination
+				dex
+				bpl	?compare_geometry
+				inx
+				stx	dbythi
+				stx	daux2
+				inx
+				stx	daux1
+				lda	#'R'
+				sta	dcomnd
+				lda	#$40
+				sta	dstats
+				lda	#$80
+				sta	dbytlo
+				jsr	sio_vector
+				bpl	?use_existing_geometry
+
+; Set PERCOM with O, then format with ! using the appropriate response length.
+
+?format_destination		jsr	use_requested_geometry
+				ldx	<requested_percom
+				ldy	>requested_percom
+				stx	dbuflo
+				sty	dbufhi
+				lda	#$0c
+				sta	dbytlo
+				lda	#$80
+				sta	dstats
+				lda	#'O'
+				sta	dcomnd
+				jsr	sio_vector
+				bpl	?percom_written
+?format_error			jmp	abort_io_error
+?percom_written			ldx	<msg_formatting
+				ldy	>msg_formatting
+				stx	message_lms
+				sty	message_lms+1
+				lda	#$e0
+				sta	dtimlo
+				lda	#'!'
+				sta	dcomnd
+				lda	#$40
+				sta	dstats
+				ldx	<sector_buffer
+				ldy	>sector_buffer
+				stx	dbuflo
+				sty	dbufhi
+				ldx	#$80
+				ldy	#$00
+				stx	dbytlo
+				sty	dbythi
+
+; A 256-byte format response is required for all double-density sizes.
+
+				lda	density_index
+				cmp	#2
+				bcc	?format_disk
+				lda	#0
+				sta	dbytlo
+				inc	dbythi
+?format_disk			lda	#0
+				sta	daux1
+				sta	daux2
+				jsr	format_disk_sio
+				bmi	?format_error
+				lda	#$06
+				sta	dtimlo
+				bne	?prepare_writes
+?use_existing_geometry		jsr	use_requested_geometry
+?prepare_writes			inc	$41
+				ldx	#$01
+				stx	daux1
+				dex
+				stx	daux2
+				ldx	<msg_writing
+				ldy	>msg_writing
+				stx	message_lms
+				sty	message_lms+1
+				jsr	reset_file_buffer_ptr
+				ldx	requested_percom+7
+				ldy	requested_percom+6
+				stx	sector_size
+				sty	sector_size+1
+				lda	#'P'
+				sta	dcomnd
+
+?next_sector			ldx	sector_size
+				ldy	sector_size+1
+				stx	dbytlo
+				sty	dbythi
+				lda	daux2
+				bne	?decode_sector
+				lda	daux1
+				cmp	#4
+				bcs	?decode_sector
+				ldx	#$80
+				ldy	#$00
+				stx	dbytlo
+				sty	dbythi
+
+; Dispatch by sector tag; the byte reader preserves the decoder cursor Y.
+
+?decode_sector			jsr	read_archive_byte
+				bne	?check_raw_tag
+				ldy	#0
+				tya
+?zero_byte			sta	sector_buffer,y
+				iny
+				cpy	dbytlo
+				bne	?zero_byte
+				beq	?write_sector
+?check_raw_tag			cmp	#1
+				bne	?rle_sector
+				ldy	#0
+?raw_byte			jsr	read_archive_byte
+				sta	sector_buffer,y
+				iny
+				cpy	dbytlo
+				bne	?raw_byte
+				beq	?write_sector
+
+; Reject counts below four and any run that would cross the sector boundary.
+
+?read_run			jsr	read_archive_byte
+				cmp	#4
+				bcc	?bad_sector
+				tax
+				jsr	read_archive_byte
+?repeat_byte			sta	sector_buffer,y
+				iny
+				dex
+				beq	?check_sector_end
+
+; A corrupt run must not wrap Y and overwrite the start of the sector.
+
+				cpy	dbytlo
+				bne	?repeat_byte
+?bad_sector			ldx	<msg_bad_sector
+				ldy	>msg_bad_sector
+				stx	message_lms
+				sty	message_lms+1
+				jmp	abort_with_message
+
+?rle_sector			sta	rle_marker
+				ldx	#23
+				ldy	#9
+				jsr	screen_address
+				iny
+				lda	rle_marker
+				jsr	print_hex_byte
+
+				ldy	#0
+?read_token			jsr	read_archive_byte
+				cmp	rle_marker
+				beq	?read_run
+				sta	sector_buffer,y
+				iny
+?check_sector_end		cpy	dbytlo
+				bne	?read_token
+
+; Checksum the reconstructed bytes, then write the complete sector with retry.
+
+?write_sector			ldx	#0
+?checksum_byte			lda	sector_buffer,x
+				clc
+				adc	disk_checksum
+				sta	disk_checksum
+				bcc	?next_checksum_byte
+				inc	disk_checksum+1
+?next_checksum_byte		inx
+				cpx	dbytlo
+				bne	?checksum_byte
+
+				jsr	sio_write_retry
+				bpl	?sector_written
+				jmp	abort_io_error
+?sector_written			jsr	advance_transfer_progress
+				ldx	#25
+				ldy	#3
+				jsr	screen_address
+				ldx	daux1
+				ldy	daux2
+				jsr	uint16_to_bcd
+				iny
+				lda	work_count
+				jsr	print_hex_byte
+				lda	work_aux
+				jsr	print_hex_byte
+
+				lda	daux1
+				cmp	disk_sector_count
+				lda	daux2
+				sbc	disk_sector_count+1
+				bcs	?check_checksum
+				inc	daux1
+				bne	?count_output
+				inc	daux2
+?count_output			lda	dbytlo
+				beq	?carry_output_count
+				clc
+				adc	bytes_written
+				sta	bytes_written
+				bcc	?update_output_count
+?carry_output_count		inc	bytes_written+1
+				bne	?update_output_count
+				inc	bytes_written+2
+?update_output_count		jsr	show_bytes_written
+
+				jmp	?next_sector
+
+; Read the two trailing checksum bytes after the declared last sector.
+
+?check_checksum			jsr	read_archive_byte
+				cmp	disk_checksum
+				bne	?checksum_error
+				jsr	read_archive_byte
+				cmp	disk_checksum+1
+				bne	?checksum_error
+				jsr	close_file
+				ldx	<msg_finished
+				ldy	>msg_finished
+				stx	message_lms
+				sty	message_lms+1
+				jsr	finish_transfer_display
+				jsr	play_completion_tone
+				jmp	wait_key
+
+?checksum_error			ldx	<msg_bad_checksum
+				ldy	>msg_bad_checksum
+				stx	message_lms
+				sty	message_lms+1
+				jmp	abort_with_message
+
+; Return the next archive byte in A, preserving caller X and Y.
+; Compare against file_buffer_end (actual CIO bytes), not just buffer capacity.
+; A refill can interrupt any decoder state, including the middle of a run.
+
+read_archive_byte		stx	io_saved_x
+				sty	io_saved_y
+?check_buffer			lda	file_buffer_ptr
+				cmp	file_buffer_end
+				lda	file_buffer_ptr+1
+				sbc	file_buffer_end+1
+				bcs	?refill_buffer
+				ldy	#0
+				lda	(file_buffer_ptr),y
+				sta	scratch_byte
+				inc	file_buffer_ptr
+				bne	?return_byte
+				inc	file_buffer_ptr+1
+?return_byte			ldx	io_saved_x
+				ldy	io_saved_y
+				lda	scratch_byte
+				rts
+
+; CIO may overwrite DCB, so save the in-progress sector-write command first.
+
+?refill_buffer			jsr	swap_disk_control_block
+				lda	destination_drive
+				cmp	source_drive
+				bne	?read_chunk
+				ldx	<msg_insert_source
+				ldy	>msg_insert_source
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+
+?read_chunk			ldx	<msg_reading
+				ldy	>msg_reading
+				stx	message_lms
+				sty	message_lms+1
+				jsr	refill_file_buffer
+				jsr	reset_file_buffer_ptr
+				jsr	swap_disk_control_block
+				lda	source_drive
+				cmp	destination_drive
+				bne	?resume_decode
+				ldx	<msg_insert_destination
+				ldy	>msg_insert_destination
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+
+; wait_writable_disk modifies the DCB. Keep the active sector-write command around it.
+
+				jsr	swap_disk_control_block
+				lda	destination_drive
+				jsr	wait_writable_disk
+				jsr	swap_disk_control_block
+
+?resume_decode			ldx	<msg_writing
+				ldy	>msg_writing
+				stx	message_lms
+				sty	message_lms+1
+				jmp	?check_buffer
+
+; CIO block read into MEMLO. X/Y = requested length (low/high).
+; CIO returns status in Y and actual byte count in file_io_length.
+
+read_file_chunk			stx	file_io_length
+				sty	file_io_length+1
+				ldx	os_memlo
+				ldy	os_memlo+1
+				stx	file_io_buffer
+				sty	file_io_buffer+1
+				lda	#$07
+				sta	file_io_command
+				ldx	#file_io_index
+				jmp	cio_vector
+
+; Read one header byte directly through CIO before buffered decoding starts.
+; Length zero is CIO's one-byte-in-A form. Preserve the caller's X counter.
+
+read_header_byte		stx	scratch_byte
+				lda	#$07
+				sta	file_io_command
+				lda	#$00
+				sta	file_io_length
+				sta	file_io_length+1
+				ldx	#file_io_index
+				jsr	cio_vector
+				bpl	?restore_x
+				jmp	abort_io_error
+?restore_x			ldx	scratch_byte
+				rts
+
+; Select the filename prompt prefix: A=0 means Output, A=1 means Input.
+; Only three characters differ; the reversed table patches them in place.
+
+set_filename_prompt		sta	scratch_byte
+				asl	@
+				adc	scratch_byte
+				tax
+				ldy	#2
+?copy_prefix			lda	filename_prefix_reversed,x
+				sta	msg_filename+2,y
+				inx
+				dey
+				bpl	?copy_prefix
+				rts
+filename_prefix_reversed	dta	$f4,$f5,$cf,$ee,$c9,$a0
+
+; Play the completion sweep through POKEY channel 1; also used at startup.
+; Waits on the OS frame clock and leaves channel 1 silent.
+
+play_completion_tone		lda	#3
+				sta	$d20f
+				ldx	#0
+				stx	$d208
+				inx
+?sweep				ldy	#$0f
+?fade				lda	#81
+				sta	$d200
+				jsr	wait_frame
+				lda	#64
+				sta	$d200
+				jsr	wait_frame
+				tya
+				ora	#$a0
+				sta	$d201
+				dey
+				bpl	?fade
+				dex
+				bpl	?sweep
+				inx
+				stx	$d200
+				stx	$d201
+				rts
+
+; Read-direction SIO with at most three attempts. Command/buffer already in DCB.
+; Returns Y status and its sign flag, including after the last failed attempt.
+
+sio_read_retry			lda	#$03
+				sta	sio_retries_left
+?attempt			lda	#$40
+				sta	dstats
+				jsr	sio_vector
+				bmi	?failed
+				rts
+?failed				dec	sio_retries_left
+				bne	?attempt
+				tya
+				rts
+
+; Write-direction SIO with at most three attempts; same status contract as read.
+
+sio_write_retry			lda	#$03
+				sta	sio_retries_left
+?attempt			lda	#$80
+				sta	dstats
+				jsr	sio_vector
+				bmi	?failed
+				rts
+?failed				dec	sio_retries_left
+				bne	?attempt
+				tya
+				rts
+
+; Abort a nested I/O operation: Y = original error code.
+; Restore the menu stack, enable display DMA, close IOCB #1, and report the error.
+; CLOSE may overwrite Y, so the original status is saved first.
+
+abort_io_error			sty	last_io_error
+				ldx	menu_stack_pointer
+				txs
+				jsr	finish_transfer_display
+				jsr	close_file
+				ldy	last_io_error
+				jsr	show_io_error
+				jmp	main_menu
+
+; Abort with the message already selected by message_lms.
+; Restore the menu stack, close IOCB #1, alert, then restart the menu.
+
+abort_with_message		ldx	menu_stack_pointer
+				txs
+				jsr	finish_transfer_display
+				jsr	close_file
+				jsr	alert_and_wait
+				jmp	main_menu
+
+; Print A as two hexadecimal digits at ($64),Y; advance Y by two.
+; Also prints packed BCD produced by uint16_to_bcd. Falls through for low digit.
+
+print_hex_byte			pha
+				lsr	@
+				lsr	@
+				lsr	@
+				lsr	@
+				jsr	print_hex_digit
+				pla
+				and	#$0f
+
+; Print low nibble A (0..15) at ($64),Y; advance Y by one.
+
+print_hex_digit			ora	#$30
+				cmp	#$3a
+				bcc	?store
+				adc	#6
+?store				sta	($64),y
+				iny
+				rts
+
+; Convert X/Y (low/high) to four packed decimal digits using decimal mode.
+; Result: work_count = high two digits, work_aux = low two digits (modulo 10000).
+; Clobbers A/X/Y and work_word; always clears decimal mode before returning.
+
+uint16_to_bcd			stx	work_word
+				sty	work_word+1
+				lda	#0
+				sta	work_count
+				sta	work_aux
+				sed
+				ldy	#$f
+?bit				asl	work_word
+				rol	work_word+1
+				ldx	#1
+?bcd_byte			lda	work_count,x
+				adc	work_count,x
+				sta	work_count,x
+				dex
+				bpl	?bcd_byte
+				dey
+				bpl	?bit
+				cld
+				rts
+
+; Emit the run held in work_count/scratch_byte; marker is work_word low byte.
+; Lengths 1..3 are literal bytes; longer runs emit marker, length, value.
+; Update the per-sector size counter and reset run length to one.
+
+emit_rle_run			ldx	work_count
+				cpx	#4
+				bcs	?packed
+?literal			inc	sector_gain_count
+				lda	scratch_byte
+				jsr	write_archive_byte
+				dex
+				bne	?literal
+				beq	?reset_count
+?packed				lda	work_word
+				jsr	write_archive_byte
+				txa
+				jsr	write_archive_byte
+				lda	scratch_byte
+				jsr	write_archive_byte
+				clc
+				lda	#3
+				adc	sector_gain_count
+				sta	sector_gain_count
+?reset_count			lda	#1
+				sta	work_count
+				rts
+
+; Append A to the archive buffer; preserve X/Y even across a full-buffer flush.
+; Count emitted file bytes and update the output display. On one drive, switch
+; to the archive disk for CIO, then request the source disk before resuming.
+
+write_archive_byte		stx	io_saved_x
+				sty	io_saved_y
+				ldy	#0
+				sta	(file_buffer_ptr),y
+				inc	file_buffer_ptr
+				bne	?check_full
+				inc	file_buffer_ptr+1
+?check_full			lda	file_buffer_ptr
+				cmp	<file_buffer_limit
+				lda	file_buffer_ptr+1
+				sbc	>file_buffer_limit
+				bcs	?flush_buffer
+?count_byte			inc	bytes_written
+				bne	?update_display
+				inc	bytes_written+1
+				bne	?update_display
+				inc	bytes_written+2
+?update_display			ldx	#$10
+				ldy	#3
+				jsr	screen_address
+				lda	bytes_written+2
+				jsr	print_hex_digit
+				lda	bytes_written+1
+				jsr	print_hex_byte
+				lda	bytes_written
+				jsr	print_hex_byte
+				ldx	io_saved_x
+				ldy	io_saved_y
+				rts
+
+; Preserve the source-sector DCB while DOS writes the full archive buffer.
+
+?flush_buffer			jsr	swap_disk_control_block
+				lda	source_drive
+				cmp	destination_drive
+				bne	?write_chunk
+				ldx	<msg_insert_destination
+				ldy	>msg_insert_destination
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+?write_chunk			lda	destination_drive
+				jsr	wait_writable_disk
+				ldx	file_buffer_capacity
+				ldy	file_buffer_capacity+1
+				jsr	write_file_chunk
+				bpl	?restore_disk_command
+				jsr	swap_disk_control_block
+				jmp	abort_io_error
+?restore_disk_command		jsr	swap_disk_control_block
+				lda	source_drive
+				cmp	destination_drive
+				bne	?resume_encode
+				ldx	<msg_insert_source
+				ldy	>msg_insert_source
+				stx	message_lms
+				sty	message_lms+1
+				jsr	wait_key
+?resume_encode			ldx	<msg_reading
+				ldy	>msg_reading
+				stx	message_lms
+				sty	message_lms+1
+				jsr	reset_file_buffer_ptr
+				jmp	?count_byte
+
+; CIO block write from MEMLO. X/Y = byte count; return CIO status/sign.
+; An empty tail must return success without calling CIO: length zero would write
+; one byte from A, which is not an empty operation.
+
+write_file_chunk		stx	file_io_length
+				sty	file_io_length+1
+				txa
+				ora	file_io_length+1
+				bne	?write_nonempty
+				ldy	#1
+				tya
+				rts
+?write_nonempty
+				ldx	<msg_writing
+				ldy	>msg_writing
+				stx	message_lms
+				sty	message_lms+1
+				lda	#11
+				sta	file_io_command
+				ldx	os_memlo
+				ldy	os_memlo+1
+				stx	file_io_buffer
+				sty	file_io_buffer+1
+				ldx	#file_io_index
+				jmp	cio_vector
+
+; Reset file_buffer_ptr to OS MEMLO, the start of the archive RAM buffer.
+
+reset_file_buffer_ptr		ldx	os_memlo
+				ldy	os_memlo+1
+				stx	file_buffer_ptr
+				sty	file_buffer_ptr+1
+				rts
+
+; Exchange all 12 DCB bytes with saved_dcb. Calling twice restores the DCB.
+; The PERCOM command template is immutable and must not be used as scratch.
+
+swap_disk_control_block		ldx	#$b
+?byte				lda	DCB,x
+				pha
+				lda	saved_dcb,x
+				sta	DCB,x
+				pla
+				sta	saved_dcb,x
+				dex
+				bpl	?byte
+				rts
+
+; Wait until the disk in ASCII drive A is present and writable.
+; Uses SIO status command S and a four-byte result. CLOBBERS THE DCB: callers
+; that must resume a sector operation wrap this call in swap_disk_control_block.
+
+wait_writable_disk		sec
+				sbc	#$30
+				sta	dunit
+				lda	#$31
+				sta	ddevic
+				ldx	<drive_status
+				ldy	>drive_status
+				stx	dbuflo
+				sty	dbufhi
+				ldx	#4
+				ldy	#0
+				stx	dbytlo
+				sty	dbythi
+				sty	$41
+				lda	#'S'
+				sta	dcomnd
+
+; Repeat status reads until a disk is available; ask again if write-protected.
+
+?read_status			lda	#$40
+				sta	dstats
+				jsr	sio_vector
+				bmi	?read_status
+				lda	drive_status
+				and	#8
+				beq	?ready
+				ldx	<msg_write_protected
+				ldy	>msg_write_protected
+				stx	message_lms
+				sty	message_lms+1
+				jsr	alert_and_wait
+				jmp	?read_status
+?ready				dec	$41
+				rts
+
+; Edit an eight-character base filename and append .FDA plus ATASCII EOL.
+; Default entry uses destination_drive; ?set_drive accepts an ASCII drive in A.
+; Return C=0 for a name, C=1 for ESC. The editor uses Y as the cursor position.
+
+prompt_filename			lda	destination_drive
+?set_drive
+				sta	archive_path+1
+				ora	#$80
+				sta	msg_filename+16
+				ldx	<msg_filename
+				ldy	>msg_filename
+				stx	message_lms
+				sty	message_lms+1
+				ldx	<msg_filename+18
+				ldy	>msg_filename+18
+				stx	$64
+				sty	$65
+				ldy	#7
+				lda	#$a0
+?clear_name			sta	($64),y
+				dey
+				bpl	?clear_name
+				iny
+?read_key			jsr	?invert_cursor
+				jsr	wait_key
+				jsr	?invert_cursor
+				cmp	#$1b
+				beq	?cancel
+				cmp	#'~'
+				beq	?delete_character
+				cmp	#$9b
+				beq	?accept
+				cmp	#'0'
+				bcc	?read_key
+				cmp	#'{'
+				bcs	?read_key
+				cpy	#8
+				bcs	?read_key
+				cmp	#$5f
+				bcc	?store_character
+				and	#$df
+?store_character		ora	#$80
+				sta	($64),y
+				iny
+				bne	?read_key
+?delete_character		tya
+				beq	?read_key
+				dey
+				lda	#$a0
+				sta	($64),y
+				bne	?read_key
+?invert_cursor			pha
+				lda	($64),y
+				eor	#$80
+				sta	($64),y
+				pla
+				rts
+
+; Copy visible text without inverse bits and terminate it with .FDA + $9B.
+
+?accept				tya
+				beq	?read_key
+				ldy	#0
+?copy_name			lda	($64),y
+				and	#$7f
+				cmp	#' '
+				beq	?append_extension
+				sta	archive_name,y
+				iny
+				cpy	#8
+				bne	?copy_name
+?append_extension		ldx	#4
+?extension_byte			lda	extension_reversed,x
+				sta	archive_name,y
+				iny
+				dex
+				bpl	?extension_byte
+				clc
+				rts
+?cancel				sec
+				rts
+
+; Reset transfer counters/checksum and set DCB sector number to 1.
+
+reset_transfer			ldx	#0
+				stx	bytes_read
+				stx	bytes_read+1
+				stx	bytes_read+2
+				stx	bytes_written
+				stx	bytes_written+1
+				stx	bytes_written+2
+				stx	disk_checksum
+				stx	disk_checksum+1
+				stx	daux2
+				inx
+				stx	daux1
+				rts
+
+; Copy the immutable PERCOM-read command template into all 12 DCB bytes.
+; Returns X=$FF; callers that use this value rely on the copy-loop convention.
+
+setup_percom_command		ldx	#$0b
+?byte				lda	percom_dcb_template,x
+				sta	DCB,x
+				dex
+				bpl	?byte
+				rts
+
+; Copy requested_percom into the working sector buffer, then FALL THROUGH
+; to show_geometry with X=density_index. Do not insert an RTS between them.
+
+use_requested_geometry		ldx	#$0b
+?byte				lda	requested_percom,x
+				sta	sector_buffer,x
+				dex
+				bpl	?byte
+				ldx	density_index
+
+; Show density/PERCOM fields and establish sector_size/disk_sector_count.
+; X = density index, sector_buffer = PERCOM block. Sector size there is big endian;
+; the private sector_size word is little endian.
+
+show_geometry			txa
+				sta	scratch_byte
+				asl	@
+				adc	scratch_byte
+				asl	@
+				sta	scratch_byte
+				lda	#5
+				tax
+				tay
+				jsr	screen_address
+				ldx	scratch_byte
+				ldy	#0
+?density_character		lda	density_names,x
+				sta	($64),y
+				inx
+				iny
+				cpy	#6
+				bne	?density_character
+				ldx	#23
+				ldy	#15
+				jsr	screen_address
+				ldx	sector_buffer
+				ldy	#0
+				jsr	uint16_to_bcd
+				iny
+				lda	work_aux
+				jsr	print_hex_byte
+				ldx	#29
+				ldy	#15
+				jsr	screen_address
+				ldx	sector_buffer+4
+				inx
+				ldy	#0
+				jsr	uint16_to_bcd
+				iny
+				lda	work_aux
+				jsr	print_hex_byte
+				ldx	#27
+				ldy	#16
+				jsr	screen_address
+				ldx	sector_buffer+3
+				ldy	#0
+				jsr	uint16_to_bcd
+				iny
+				lda	work_aux
+				jsr	print_hex_byte
+				ldx	#27
+				ldy	#17
+				jsr	screen_address
+				lda	density_index
+				asl	@
+				tax
+				ldy	disk_sector_counts+1,x
+				lda	disk_sector_counts,x
+				tax
+				stx	disk_sector_count
+				sty	disk_sector_count+1
+				jsr	uint16_to_bcd
+				iny
+				lda	work_count
+				jsr	print_hex_byte
+				lda	work_aux
+				jsr	print_hex_byte
+				ldy	sector_buffer+6
+				ldx	sector_buffer+7
+				stx	sector_size
+				sty	sector_size+1
+				rts
+
+; Show the low five hexadecimal digits of the 24-bit input byte counter.
+
+show_bytes_read			ldx	#6
+				ldy	#3
+				jsr	screen_address
+				lda	bytes_read+2
+				jsr	print_hex_digit
+				lda	bytes_read+1
+				jsr	print_hex_byte
+				lda	bytes_read
+				jmp	print_hex_byte
+
+; Show the low five hexadecimal digits of the 24-bit output byte counter.
+
+show_bytes_written		ldx	#$10
+				ldy	#3
+				jsr	screen_address
+				lda	bytes_written+2
+				jsr	print_hex_digit
+				lda	bytes_written+1
+				jsr	print_hex_byte
+				lda	bytes_written
+				jmp	print_hex_byte
+
+; Fill the archive buffer. Partial EOF is valid only if CIO returned bytes.
+; Record the actual end pointer before updating the input byte counter.
+; A non-EOF error or a zero-byte read aborts instead of replaying stale data.
+
+refill_file_buffer		ldx	file_buffer_capacity
+				ldy	file_buffer_capacity+1
+				jsr	read_file_chunk
+				bpl	?check_length
+				cpy	#eof_status
+				beq	?check_length
+				jmp	abort_io_error
+?check_length			lda	file_io_length
+				ora	file_io_length+1
+				bne	?set_buffer_end
+
+; EOF with no bytes cannot satisfy read_archive_byte: do not replay stale buffer contents.
+
+				ldy	#eof_status
+				jmp	abort_io_error
+?set_buffer_end			clc
+				lda	os_memlo
+				adc	file_io_length
+				sta	file_buffer_end
+				lda	os_memlo+1
+				adc	file_io_length+1
+				sta	file_buffer_end+1
+				clc
+				lda	file_io_length
+				adc	bytes_read
+				sta	bytes_read
+				lda	file_io_length+1
+				adc	bytes_read+1
+				sta	bytes_read+1
+				bcc	?update_input_count
+				inc	bytes_read+2
+?update_input_count		jmp	show_bytes_read
+
+; Filenames, menu shortcuts and persistent workspace
+
+archive_path			dta	c'D1:'
+archive_name			.ds	$0e ; Eight-character name, extension and ATASCII end-of-line.
+extension_reversed		dta	b($9b),c'ADF.'
+directory_pattern		dta	c'D?:*.*',b($9b)
+menu_keys			dta	c'kfsdrptvcob'
+menu_item_count			equ	*-menu_keys
+
+requested_percom		.ds	$0c ; Target PERCOM block, separate from the drive response.
+
+menu_selection			.ds	1 ; Selected main-menu item (0..menu_item_count-1).
+directory_scroll		.ds	1 ; Number of directory records scrolled past.
+directory_stride		.ds	1 ; Directory record stride used by the original browser.
+directory_entries		.ds	1 ; Directory line count / last selectable line, depending on phase.
+directory_selection		.ds	1 ; Highlighted directory row (0..9).
+directory_rows_left		.ds	1 ; Remaining directory rows to draw.
+density_index			.ds	1 ; 0 = SD, 1 = ED, 2 = DD, 3 = 360 KB, 4 = 720 KB.
+sio_retries_left		.ds	1 ; Remaining SIO attempts.
+drive_status			.ds	4 ; Four-byte response to drive status command S.
+saved_dcb			.ds	12 ; Swap space for DCB; never aliases the immutable template.
+file_buffer_end			.ds	2 ; One past the last valid byte returned by CIO.
+menu_stack_pointer		.ds	1 ; Stack pointer before dispatch; abort paths restore it.
+last_io_error			.ds	1 ; Preserved across CLOSE during error cleanup.
+
+; PERCOM fields in density order: SD, ED, DD, 360 KB, 720 KB.
+; Sector length is stored high byte first in a PERCOM block.
+
+geometry_tracks			dta	40,40,40,40,80
+geometry_sides			dta	0,0,0,1,1
+geometry_sectors_per_track	dta	18,26,18,18,18
+geometry_sector_size_lo		dta	128,128,0,0,0
+geometry_sector_size_hi		dta	0,0,1,1,1
+geometry_recording		dta	0,4,4,4,4
+
+; Build requested_percom for the header's density, retaining unspecified fields
+; from the drive's current PERCOM response. Size fields use big-endian order.
+
+build_requested_percom		ldx	#11
+?copy_current			lda	sector_buffer,x
+				sta	requested_percom,x
+				dex
+				bpl	?copy_current
+				ldx	density_index
+				lda	geometry_tracks,x
+				sta	requested_percom
+				lda	geometry_sides,x
+				sta	requested_percom+4
+				lda	geometry_sectors_per_track,x
+				sta	requested_percom+3
+				lda	#0
+				sta	requested_percom+2
+				lda	geometry_sector_size_lo,x
+				sta	requested_percom+7
+				lda	geometry_sector_size_hi,x
+				sta	requested_percom+6
+				lda	geometry_recording,x
+				sta	requested_percom+5
+				rts
+
+code_end			equ	*
+
+				run	start_program
+
+; End of the restored source.

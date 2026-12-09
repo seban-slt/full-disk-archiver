@@ -1,0 +1,11 @@
+* text=auto
+*.py text eol=lf
+# Recognize XASM sources as Assembly and include them in GitHub language statistics.
+*.xsm text eol=lf linguist-language=Assembly linguist-detectable=true
+*.md text eol=lf
+Makefile text eol=lf
+*.xex binary
+*.atr binary
+*.dcm binary
+*.dc3 binary
+*.png binary

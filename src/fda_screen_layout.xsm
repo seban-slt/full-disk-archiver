@@ -1,0 +1,131 @@
+; Original EKR.LIB data, with readable XASM strings and no control characters.
+; The title revision is now 1.1. The on-disk format remains FDA1.0.
+; c strings preserve byte values; a trailing * flips bit 7 (inverse video).
+; Most of the UI uses a rearranged font; msg_insert_before_close retains
+; the original ANTIC (d) encoding.
+; Keep spacing and inverse attributes: the program patches fields by offset.
+
+; Main screen: 32 columns. Frame/arrow glyphs remain numeric.
+; Repeated bytes use :count (decimal); each group below is one screen row.
+
+screen_layout			dta	$11,$12,$12,c' Full Disk Archiver v.1.1 '*,$12,$12,$05
+				dta	c'|Seban/Code3^Slight; 1993, 2026|'
+
+				dta	$1a,$12,$17
+:8				dta	$12
+				dta	$17
+:9				dta	$12
+				dta	$17
+:7				dta	$12
+				dta	$17,$12,$03
+
+				dta	c' ',$11,$03,c'In:00000|Out:00000|S:#0000',$1a,$05,c' '
+
+				dta	$11,$18
+:9				dta	$12
+				dta	$13
+:9				dta	$12
+				dta	$13
+:8				dta	$12
+				dta	$18,$05
+
+				dta	c'|Dns:      |Toms: OFF|Pack: ON |'
+
+				dta	$01
+:10				dta	$12
+				dta	$13
+:9				dta	$12
+				dta	$13
+:9				dta	$12
+				dta	$04
+
+				dta	c'| ',$1d,c' Menu ',$1d,c' |Src: D1: |Dst: D1: |'
+
+				dta	$01
+:10				dta	$12
+				dta	$18
+:8				dta	$12
+				dta	$17,$18
+:4				dta	$12
+				dta	$17
+:4				dta	$12
+				dta	$04
+
+				dta	c'|',c'turn disK into file'*,c'|c:$00|    |'
+
+				dta	c'|turn File into disk',$01
+:5				dta	$12
+				dta	$18
+:4				dta	$12
+				dta	$04
+
+				dta	c'|change Source      |Screen:ON |'
+
+				dta	c'|change Destination ',$01
+:10				dta	$12
+				dta	$04
+
+				dta	c'|diRectory          |Disk Info:|'
+
+				dta	c'|Pack disk ?       ',$11,$18
+:10				dta	$12
+				dta	$04
+
+				dta	c'|Toms turbo ?      |t:#00 s:#00|'
+				dta	c'|driVes: '
+toms_drives_value		dta	c'1-------'
+				dta	c'  |SpT : #00  |'
+				dta	c'|sCreen            |SoD : #0000|'
+				dta	c'|fOrmat disk ?     |Fmt :'
+format_value			dta	c' AUTO '
+				dta	c'|'
+				dta	c'|Back to DOS       |           |'
+
+				dta	$1a
+:18				dta	$12
+				dta	$18
+:11				dta	$12
+				dta	$03
+screen_rows			equ	[*-screen_layout]/32
+
+; Status messages. Numeric bytes retain the original arrow glyphs.
+
+msg_menu			dta	c' Select option '*,$9d,$9c,c', press RETURN '*
+msg_filename			dta	c'  Output Name: Dx:        .FDA  '*
+msg_write_protected		dta	c' Unprotect destination disk !!! '*
+msg_io_error			dta	c'       '*,$9f,c' I/O Error #000 '*,$9e,c'       '*
+msg_insert_source		dta	c'       Insert Source Disk       '*
+msg_insert_destination		dta	c'    Insest Destination Disk     '*
+msg_choose_drive		dta	c'    Please select drive: 1-8    '*
+msg_directory_keys		dta	c' '*,$9d,$9c,c' move cursor , RETURN - exit '*
+msg_bad_geometry		dta	c'       Bad Disk Format...       '*
+msg_reading			dta	c'Reading Source disk, please wait'*
+msg_finished			dta	c' Finished, hit a key to restart '*
+msg_writing			dta	c' Writing on destination disk... '*
+msg_confirm_exit		dta	c'      Are You Sure (Y/'*,c'N',c') ?      '*
+msg_bad_header			dta	c'   Sorry, not FDA1.0 file !!!   '*
+msg_formatting			dta	c' Formatting Destination, Wait ! '*
+msg_checking_geometry		dta	c'Checking disk format, one moment'*
+msg_bad_checksum		dta	c" Sorry,bad checksum, It's over! "*
+msg_welcome			dta	c' Welcome to Full Disk Archiver! '*
+
+; This original message uses ANTIC screen codes instead of c strings.
+
+msg_insert_before_close		dta	d" Put Dest., I'm must close file "*
+
+; Directory window: 20 columns.
+
+directory_window		dta	$11,c'D?:',$12,c' Directory '*
+:3				dta	$12
+				dta	$05
+
+:10				dta	c'|                  |'
+
+				dta	$1a
+:18				dta	$12
+				dta	$03
+
+; New diagnostic for malformed sector data.
+
+msg_bad_sector			dta	c' Invalid FDA sector data!        '
+msg_toms_drives			dta	c'1-8: toggle drive, RETURN: done  '*
